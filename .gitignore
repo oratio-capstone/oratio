@@ -3,3 +3,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Simulator voices recorded on each computer (sw/tools/make_sim_voices.py)
+sw/tools/sim_voices/

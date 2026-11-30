@@ -13,6 +13,8 @@ Each node has its own UDP socket (so its own source port, like a real node) and 
     hears speech)
   - microphone audio whenever the gateway asks for it (an SOS or an emergency listen: the
     'N' control packet), quiet background sound when the wearer isn't speaking
+Speech is a test tone, or real spoken lines (mining emergencies) if they have been recorded
+with tools/make_sim_voices.py: each worker then gets its own voice. --no-voices forces the tone.
 Optional events: a node going silent (dropped) or sending an SOS at a given time.
 When a relay goes silent, everything behind it goes quiet for --reroute seconds while
 the mesh finds new parents, then carries on through another relay.
@@ -34,6 +36,7 @@ import random
 import struct
 import sys
 import time
+import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gateway"))
@@ -43,6 +46,26 @@ SAMPLES_PER_FRAME = protocol.AUDIO_FRAME_BYTES // 2
 RELAY_ID_BASE = 100
 PI_MAC = "02:00:00:ff:ff:ff"   # BSSID of the Pi's access point
 SWITCH_MARGIN_DB = 6           # a worker changes relay only if the new one is this much stronger
+VOICES_DIR = Path(__file__).resolve().parent / "sim_voices"
+FRAME_BYTES = SAMPLES_PER_FRAME * 2
+
+
+def load_voices(folder: Path) -> list[list[bytes]]:
+    """Clips recorded by make_sim_voices.py, grouped by voice: v<voice>_<line>.wav.
+    Only 16 kHz 16-bit mono clips are used (the devices' format)."""
+    voices: dict[str, list[bytes]] = {}
+    for path in sorted(folder.glob("v*_*.wav")):
+        try:
+            with wave.open(str(path), "rb") as w:
+                if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, protocol.SAMPLE_RATE):
+                    continue
+                pcm = w.readframes(w.getnframes())
+        except (wave.Error, OSError):
+            continue
+        if sys.byteorder == "big":
+            pcm = bytes(b for i in range(0, len(pcm), 2) for b in (pcm[i + 1], pcm[i]))
+        voices.setdefault(path.name.split("_")[0], []).append(pcm)
+    return [clips for _, clips in sorted(voices.items()) if clips]
 
 
 def fake_mac(node_id: int) -> str:
@@ -90,6 +113,11 @@ class SimNode:
         self.talking = False
         self.control = 0               # last flags from the gateway
         self.control_at = 0.0          # when they arrived; 3 s of silence = all off
+        self.clips: list[bytes] = []   # recorded lines in this worker's voice (empty = test tone)
+        self.clip: bytes | None = None
+        self.clip_pos = 0
+        self.gap = 0                   # frames of pause before the next line
+        self.line_done: asyncio.Event | None = None
         self.transport: asyncio.DatagramTransport | None = None
         self.sent = 0
 
@@ -129,7 +157,29 @@ class SimNode:
             node = node.parent
         return chain
 
+    def _voice_frame(self) -> bytes:
+        """20 ms of a recorded line, with a short pause between lines."""
+        if self.gap > 0:
+            self.gap -= 1
+            noise = [int(self.rng.uniform(-150, 150)) for _ in range(SAMPLES_PER_FRAME)]
+            return struct.pack(f"<{SAMPLES_PER_FRAME}h", *noise)  # room noise, not digital silence
+        if self.clip is None:
+            self.clip, self.clip_pos = self.rng.choice(self.clips), 0
+        frame = self.clip[self.clip_pos:self.clip_pos + FRAME_BYTES]
+        self.clip_pos += FRAME_BYTES
+        if self.clip_pos >= len(self.clip):
+            self.clip = None
+            self.gap = self.rng.randint(30, 90)  # 0.6-1.8 s
+            if self.line_done is not None:
+                self.line_done.set()
+        return frame.ljust(FRAME_BYTES, b"\0")
+
     def _audio_frame(self) -> bytes:
+        if self.clips and (self.talking or self.control & protocol.CONTROL_STREAM):
+            return self._voice_frame()  # someone listening during an SOS hears the worker speak
+        return self._tone_frame()
+
+    def _tone_frame(self) -> bytes:
         """20 ms of a speech-like test signal: a voiced tone with harmonics whose loudness
         follows random 'syllables' (0.1-0.35 s) separated by short pauses."""
         if self.burst_left <= 0:
@@ -156,7 +206,12 @@ class SimNode:
         emergency listen."""
         while True:
             self.talking = True
-            await asyncio.sleep(self.rng.uniform(4, 10))
+            if self.clips:  # say one or two whole lines
+                for _ in range(self.rng.randint(1, 2)):
+                    self.line_done = asyncio.Event()
+                    await self.line_done.wait()
+            else:
+                await asyncio.sleep(self.rng.uniform(4, 10))
             self.talking = False
             await asyncio.sleep(self.rng.uniform(8, 20))
 
@@ -255,6 +310,10 @@ async def run(args: argparse.Namespace) -> None:
                for i in range(1, args.nodes + 1)]
     nodes = relays + workers
     by_id = {n.node_id: n for n in nodes}
+    voices = [] if getattr(args, "no_voices", False) else load_voices(VOICES_DIR)
+    for i, worker in enumerate(workers):
+        if voices:
+            worker.clips = voices[i % len(voices)]
     for node in nodes:
         await node.connect(args.host, args.port)
 
@@ -285,6 +344,8 @@ async def run(args: argparse.Namespace) -> None:
     relay_ids = ", ".join(str(r.node_id) for r in relays) or "none"
     print(f"Simulating {len(relays)} relays ({relay_ids}) + {len(workers)} workers -> "
           f"{args.host}:{args.port} (talkers: {talkers}). Ctrl+C to stop.")
+    print(f"Speech: {len(voices)} recorded voice(s)" if voices else
+          "Speech: test tone (record real lines with tools/make_sim_voices.py)")
     start = time.monotonic()
     try:
         if args.duration:
@@ -314,6 +375,7 @@ def main() -> None:
                         help="node goes silent at this time (repeatable)")
     parser.add_argument("--sos", action="append", default=[], metavar="NODE:SECONDS",
                         help="node sends an SOS at this time (repeatable)")
+    parser.add_argument("--no-voices", action="store_true", help="use the test tone even if voices are recorded")
     parser.add_argument("--duration", type=float, default=0, help="stop after N seconds (default: run forever)")
     parser.add_argument("--seed", type=int, default=None, help="random seed for repeatable runs")
     args = parser.parse_args()
