@@ -62,6 +62,20 @@ steps:
   displayName: 'Cache PlatformIO toolchain'
   condition: and(succeeded(), eq(variables['RUN_FW'], 'true'))
 
+# Reuses compiled firmware between runs, so a build only recompiles what changed instead
+# of all of ESP-IDF. Every run saves its build under its own commit; restoreKeys then
+# picks the newest one with the same settings. A PR can read main's caches (not the other
+# way round), so PRs start from main's last build. Changing the platform, sdkconfig or
+# components gives a new key prefix, i.e. a clean build.
+- task: Cache@2
+  inputs:
+    key: 'pio-build | "$(Agent.OS)" | fw/platformio.ini | fw/sdkconfig.defaults | fw/sdkconfig.defaults.esp32s3 | fw/dependencies.lock | "$(Build.SourceVersion)"'
+    restoreKeys: |
+      pio-build | "$(Agent.OS)" | fw/platformio.ini | fw/sdkconfig.defaults | fw/sdkconfig.defaults.esp32s3 | fw/dependencies.lock
+    path: $(Build.SourcesDirectory)/fw/.pio/build
+  displayName: 'Cache compiled firmware'
+  condition: and(succeeded(), eq(variables['RUN_FW'], 'true'))
+
 # The S3 firmware: the mesh roles and the audio build.
 # Retries cover GitHub download timeouts (HTTP 504) while installing the toolchain.
 - script: |
