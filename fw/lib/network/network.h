@@ -27,6 +27,12 @@ bool network_is_connected(void);
  */
 esp_err_t network_task_start(MessageBufferHandle_t capture_buffer, MessageBufferHandle_t playback_buffer);
 
+/* Alternative receive path: send jitter_packet_t records to a jitter task.
+ * Capture retains the existing audio_frame_t contract. Start only one network task.
+ * jitter_buffer must have JITTER_INPUT_BYTES capacity and one consumer.
+ */
+esp_err_t network_task_start_buffered(MessageBufferHandle_t capture_buffer, MessageBufferHandle_t jitter_buffer);
+
 typedef enum
 {
     ORATIO_PACKET_AUDIO = 'A',

@@ -16,6 +16,7 @@
 #endif
 
 #include "network.h"
+#include "jitter_task.h"
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -33,6 +34,7 @@
 #include "esp_mesh_lite.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
@@ -79,6 +81,7 @@ static char s_softap_ssid[SOFTAP_SSID_BUFFER_SIZE];
 static MessageBufferHandle_t s_capture_buffer = NULL;
 static MessageBufferHandle_t s_playback_buffer = NULL;
 static TaskHandle_t s_network_task_handle = NULL;
+static bool s_use_jitter;
 
 /* Future LED state. Atomic access keeps event-task writes and cross-core reads safe.
  * This tracks the local upstream connection, not gateway reachability or delivery.
@@ -147,6 +150,7 @@ static void network_connection_event(void *arg, esp_event_base_t event_base, int
         (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP))
     {
         atomic_store_explicit(&s_network_connected, false, memory_order_relaxed);
+        jitter_task_reset();
     }
 }
 
@@ -617,6 +621,7 @@ static esp_err_t network_socket_ensure_ready(network_context_t *context)
 /* Every socket failure follows the same close/reset/backoff path. */
 static void network_socket_recover(network_context_t *context)
 {
+    jitter_task_reset();
     if (context->socket_fd >= 0)
     {
         close(context->socket_fd);
@@ -738,13 +743,26 @@ static bool network_is_gateway_sender(const network_context_t *context, const st
            sender->sin_port == context->server_address.sin_port;
 }
 
-static void network_deliver_audio_frame(const audio_frame_t *frame)
+static void network_deliver_audio_frame(const audio_frame_t *frame, uint16_t sender_id, int64_t arrival_us,
+                                        uint32_t generation)
 {
     if (s_playback_buffer == NULL)
     {
         return;
     }
-    if (xMessageBufferSend(s_playback_buffer, frame, sizeof(*frame), 0) != sizeof(*frame))
+    static jitter_packet_t packet;
+    const void *record = frame;
+    size_t record_size = sizeof(*frame);
+    if (s_use_jitter)
+    {
+        packet.frame = *frame;
+        packet.sender_id = sender_id;
+        packet.arrival_us = arrival_us;
+        packet.generation = generation;
+        record = &packet;
+        record_size = sizeof(packet);
+    }
+    if (xMessageBufferSend(s_playback_buffer, record, record_size, 0) != record_size)
     {
         s_metrics.playback_drops++;
     }
@@ -759,8 +777,10 @@ static esp_err_t network_process_receive(network_context_t *context)
     static audio_frame_t frame;
     struct sockaddr_in sender = {0};
     socklen_t sender_length = sizeof(sender);
+    const uint32_t generation = jitter_task_generation();
     ssize_t bytes_received = recvfrom(context->socket_fd, receive_buffer, sizeof(receive_buffer), 0,
                                       (struct sockaddr *)&sender, &sender_length);
+    const int64_t arrival_us = esp_timer_get_time();
 
     if (bytes_received < 0)
     {
@@ -811,7 +831,7 @@ static esp_err_t network_process_receive(network_context_t *context)
         return ESP_OK;
     }
     s_metrics.received_audio++;
-    network_deliver_audio_frame(&frame);
+    network_deliver_audio_frame(&frame, header.node_id, arrival_us, generation);
     return ESP_OK;
 }
 
@@ -871,7 +891,8 @@ static void network_task(void *arg)
 /* 8. Public task startup                                                     */
 /* ========================================================================== */
 
-esp_err_t network_task_start(MessageBufferHandle_t capture_buffer, MessageBufferHandle_t playback_buffer)
+static esp_err_t network_start(MessageBufferHandle_t capture_buffer, MessageBufferHandle_t playback_buffer,
+                               bool use_jitter)
 {
     /* Call from startup once; task-owned buffers and message buffer handles are shared. */
     if (s_network_task_handle != NULL)
@@ -881,9 +902,24 @@ esp_err_t network_task_start(MessageBufferHandle_t capture_buffer, MessageBuffer
 
     s_capture_buffer = capture_buffer;
     s_playback_buffer = playback_buffer;
+    s_use_jitter = use_jitter;
 
     BaseType_t result = xTaskCreatePinnedToCore(network_task, "network_task", 4096, NULL, tskIDLE_PRIORITY + 1,
                                                 &s_network_task_handle, NETWORK_TASK_CORE);
 
     return (result == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+esp_err_t network_task_start(MessageBufferHandle_t capture_buffer, MessageBufferHandle_t playback_buffer)
+{
+    return network_start(capture_buffer, playback_buffer, false);
+}
+
+esp_err_t network_task_start_buffered(MessageBufferHandle_t capture_buffer, MessageBufferHandle_t jitter_buffer)
+{
+    if (jitter_buffer == NULL || capture_buffer == jitter_buffer)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return network_start(capture_buffer, jitter_buffer, true);
 }
