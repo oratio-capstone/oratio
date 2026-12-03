@@ -1,43 +1,135 @@
+/* AB#63: normal two-way voice application, moved from the former test 63.
+ * Root forwards mesh traffic and sends heartbeats; nodes capture and play audio.
+ * Other test suites supply their own app_main through APP_TEST_BUILD.
+ */
 #ifndef APP_TEST_BUILD
-#include "storage.h"
-#include "driver/gpio.h"
+#include "audio_capture.h"
+#include "audio_output.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include <stdbool.h>
+#include "network.h"
+#include "playback.h"
+#include "storage.h"
 
-#define BLINK_GPIO GPIO_NUM_8
+#if (APP_IS_ROOT != 0) && (APP_IS_ROOT != 1)
+#error "APP_IS_ROOT must be 0 or 1"
+#endif
 
-static const char *TAG = "BLINK_APP";
+static const char *TAG = "ORATIO_APP";
+static MessageBufferHandle_t s_capture_buffer;
+static MessageBufferHandle_t s_playback_buffer;
+
+/* Workers have both audio paths. The root has neither: its NULL buffer handles
+ * select heartbeat-only application traffic while Mesh-Lite forwards node traffic.
+ */
+static esp_err_t voice_endpoint_open(void)
+{
+#if APP_IS_ROOT
+    return ESP_OK;
+#else
+    s_capture_buffer = xMessageBufferCreate(NETWORK_CAPTURE_BUFFER_BYTES);
+    s_playback_buffer = xMessageBufferCreate(NETWORK_PLAYBACK_BUFFER_BYTES);
+    if (s_capture_buffer == NULL || s_playback_buffer == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t result = audio_capture_open();
+    if (result != ESP_OK)
+    {
+        return result;
+    }
+    return audio_output_open();
+#endif
+}
+
+/* Only call before the network task owns the buffers; workers have no stop API. */
+static void voice_endpoint_close(void)
+{
+#if !APP_IS_ROOT
+    (void)audio_capture_close();
+    (void)audio_output_close();
+#endif
+    if (s_capture_buffer != NULL)
+    {
+        vMessageBufferDelete(s_capture_buffer);
+        s_capture_buffer = NULL;
+    }
+    if (s_playback_buffer != NULL)
+    {
+        vMessageBufferDelete(s_playback_buffer);
+        s_playback_buffer = NULL;
+    }
+}
+
+/* Start playback first so incoming frames can drain before capture begins.
+ * Each buffer still has exactly one writer and one reader; no audio copies or
+ * application-level producer/consumer switching are needed in this test.
+ */
+static esp_err_t voice_endpoint_start(void)
+{
+#if APP_IS_ROOT
+    ESP_LOGI(TAG, "ROOT: mesh relay and gateway connection; no local audio");
+    return ESP_OK;
+#else
+    esp_err_t result = playback_task_start(s_playback_buffer);
+    if (result != ESP_OK)
+    {
+        return result;
+    }
+
+    result = audio_capture_task_start(s_capture_buffer);
+    if (result == ESP_OK)
+    {
+        ESP_LOGI(TAG, "VOICE NODE: capture and playback started; hold PTT to send, incoming audio plays automatically");
+    }
+    return result;
+#endif
+}
 
 void app_main(void)
 {
-    /* Application startup owns persistent storage; initialize it before networking. */
-    const esp_err_t storage_result = storage_init();
-    if (storage_result != ESP_OK)
+    /* Initialize shared persistence before Wi-Fi, then prepare the audio endpoint. */
+    esp_err_t result = storage_init();
+    if (result != ESP_OK)
     {
-        ESP_LOGE(TAG, "Storage initialization failed: %s", esp_err_to_name(storage_result));
+        ESP_LOGE(TAG, "Storage initialization failed: %s", esp_err_to_name(result));
+        return;
+    }
+    result = voice_endpoint_open();
+    if (result != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Audio setup failed: %s", esp_err_to_name(result));
+        voice_endpoint_close();
         return;
     }
 
-    ESP_LOGI(TAG, "Configuring LED GPIO...");
-
-    // 1. Reset pin to default state and set direction as output
-    gpio_reset_pin(BLINK_GPIO);
-    gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT);
-
-    bool state = false;
-
-    // 2. Loop forever
-    while (true)
+    /* Mesh startup is asynchronous. Connection logs and the gateway registry,
+     * rather than this return value, establish readiness for a manual voice run.
+     */
+    result = mesh_network_init();
+    if (result == ESP_OK)
     {
-        state = !state;
-        gpio_set_level(BLINK_GPIO, state);
-
-        ESP_LOGI(TAG, "LED State: %s", state ? "ON" : "OFF");
-
-        // 3. Delay for 1000 milliseconds using FreeRTOS ticks
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        result = network_task_start(s_capture_buffer, s_playback_buffer);
     }
+    if (result != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Network startup failed: %s", esp_err_to_name(result));
+        voice_endpoint_close();
+        return;
+    }
+
+    /* From here the network owns access to these buffers for its lifetime.
+     * Keep them alive if either audio worker fails to start: playback may already
+     * be running when capture startup fails. There is no worker stop API; reset to retry.
+     */
+    result = voice_endpoint_start();
+    if (result != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Audio worker failed: %s; reset after correcting the fault", esp_err_to_name(result));
+        return;
+    }
+    ESP_LOGI(TAG, "Pipeline started: %u Hz, %u samples/frame, %u PCM bytes/frame", (unsigned int)AUDIO_SAMPLE_RATE_HZ,
+             (unsigned int)AUDIO_SAMPLES_PER_FRAME, (unsigned int)(AUDIO_SAMPLES_PER_FRAME * sizeof(int16_t)));
+    /* app_main returns; capture, network and playback tasks keep running. */
 }
 #endif
