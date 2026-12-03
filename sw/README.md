@@ -9,6 +9,7 @@ Python code that runs on the Raspberry Pi gateway, plus its setup scripts.
 | `gateway/` | Process 1: UDP side + WebSocket server on one asyncio loop |
 | `web/` | Process 2: the static dashboard page |
 | `tools/sim_nodes.py` | Fake mesh nodes over UDP, for development and load tests |
+| `tools/make_sim_voices.py` | Records spoken lines for the simulator with the computer's text-to-speech |
 | `tools/run_dev.py` | Starts gateway + page + simulator in one terminal |
 | `pi-setup/` | Scripts that set up a fresh Pi, see `pi-setup/README.md` |
 
@@ -72,6 +73,12 @@ By default: node 3 goes silent at 10 s (marked dropped about 3 s later), node 5 
 | More relays, further apart | `python sw/tools/run_dev.py --relays 5 --spacing 80` |
 | Gateway + page only, e.g. with a real ESP | `python sw/tools/run_dev.py --no-sim` |
 | Don't open the browser | `python sw/tools/run_dev.py --no-browser` |
+
+**Spoken lines instead of a test tone.** Run `python sw/tools/make_sim_voices.py` once: it records a few
+mining-emergency lines with your computer's built-in voices (Windows and macOS: nothing to install;
+Linux: `espeak-ng`). Each simulated worker then speaks in its own voice when it talks, or when the
+dashboard listens during an SOS or an emergency listen. The clips stay on your computer
+(`sw/tools/sim_voices/`, ignored by Git); `--no-voices` goes back to the tone.
 
 To run the pieces separately instead (one terminal each):
 
