@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "driver/gpio.h"
 #include "esp_err.h"
 #include "audio_common.h"
 #include "freertos/FreeRTOS.h"
@@ -19,6 +20,9 @@ void mesh_network_log_status(void);
  * Safe to read from tasks on either core; networking owns updates.
  */
 bool network_is_connected(void);
+
+#define NETWORK_LED_GPIO GPIO_NUM_4 // status LED: mirrors network_is_connected()
+
 /* One writer and one reader per buffer, with handles kept alive for the task.
  * Capture: producer -> network, one complete audio_frame_t per message.
  * Playback: network -> consumer, one complete audio_frame_t per message (audio only).

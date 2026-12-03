@@ -143,6 +143,8 @@ static void capture_task(void *arg)
 
     while (true)
     {
+        bool frame_sent = false; // drives the status LED
+
         // 1. Read one 20 ms frame (blocks until it has arrived). Always read, even with the button up,
         //    so the I2S buffers never fill with old audio.
         const esp_err_t err = audio_capture_read(s_frame.samples, AUDIO_SAMPLES_PER_FRAME);
@@ -170,12 +172,16 @@ static void capture_task(void *arg)
             if (xMessageBufferSend(s_output, &s_frame, sizeof(s_frame), 0) == sizeof(s_frame))
             {
                 sent++;
+                frame_sent = true;
             }
             else
             {
                 dropped++;
             }
         }
+
+        // LED on only for a frame that was read, PTT held and accepted by the network buffer.
+        gpio_set_level(AUDIO_CAPTURE_LED_GPIO, frame_sent);
 
         // Summary on a timer, so read errors show even while the button is up.
         const TickType_t now = xTaskGetTickCount();
@@ -205,6 +211,8 @@ esp_err_t audio_capture_task_start(MessageBufferHandle_t output)
         ESP_LOGE(TAG, "PTT button setup failed: %s", esp_err_to_name(err));
         return err;
     }
+    gpio_reset_pin(AUDIO_CAPTURE_LED_GPIO);
+    gpio_set_direction(AUDIO_CAPTURE_LED_GPIO, GPIO_MODE_OUTPUT); // starts low: LED off
 
     s_output = output;
     if (xTaskCreatePinnedToCore(capture_task, "audio_capture", TASK_STACK_BYTES, NULL, TASK_PRIORITY, NULL,
