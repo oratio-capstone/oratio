@@ -2,6 +2,7 @@
 #include "audio_common.h"
 #include "audio_output.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_log.h"
@@ -12,6 +13,8 @@ static const char *TAG = "PLAYBACK";
 // 1.0f = unchanged, 2.0f ~ +6 dB, 4.0f ~ +12 dB. Loud samples are clamped to the int16 range,
 // so a high gain clips the peaks.
 static const float PLAYBACK_GAIN = 2.0f;
+// No frame for this long means nobody is talking: the status LED turns off.
+static const uint32_t PLAYBACK_IDLE_MS = 100;
 
 // Startup calls task_start once, after opening the driver. The caller retains
 // the input buffer for this task's lifetime and supplies exactly one producer.
@@ -42,13 +45,19 @@ static void playback_task(void *argument)
     TickType_t last_log = xTaskGetTickCount();
     while (true)
     {
-        const size_t received = xMessageBufferReceive(input, &frame, sizeof(frame), portMAX_DELAY);
-        configASSERT(received != 0); // Producer must send messages that fit audio_frame_t.
+        // Wait at most PLAYBACK_IDLE_MS so the LED can turn off when the audio stops.
+        const size_t received = xMessageBufferReceive(input, &frame, sizeof(frame), pdMS_TO_TICKS(PLAYBACK_IDLE_MS));
         // Messages contain the whole struct; length counts valid samples, not bytes.
         // Sequence is intentionally unused until packet reordering is introduced.
-        if (received != sizeof(frame) || frame.length == 0 || frame.length > AUDIO_SAMPLES_PER_FRAME)
+        const bool got_frame =
+            received == sizeof(frame) && frame.length != 0 && frame.length <= AUDIO_SAMPLES_PER_FRAME;
+        gpio_set_level(PLAYBACK_LED_GPIO, got_frame); // LED on = a valid frame came out of the buffer
+        if (!got_frame)
         {
-            errors++;
+            if (received != 0) // 0 = idle (nobody talking), not an error
+            {
+                errors++;
+            }
         }
         else
         {
@@ -78,6 +87,8 @@ esp_err_t playback_task_start(MessageBufferHandle_t input)
     {
         return ESP_ERR_INVALID_STATE;
     }
+    gpio_reset_pin(PLAYBACK_LED_GPIO);
+    gpio_set_direction(PLAYBACK_LED_GPIO, GPIO_MODE_OUTPUT); // starts low: LED off
     // The agreed core-1 affinity applies to S3; C3 has only core 0.
 #if CONFIG_FREERTOS_UNICORE
     const BaseType_t core = 0;
