@@ -16,6 +16,7 @@
 #define AUDIO_CAPTURE_WS_GPIO GPIO_NUM_40
 #define AUDIO_CAPTURE_SD_GPIO GPIO_NUM_41
 #define AUDIO_CAPTURE_PTT_GPIO GPIO_NUM_21 // push-to-talk button to GND, internal pull-up
+#define AUDIO_CAPTURE_LED_GPIO GPIO_NUM_5  // status LED: on while frames are being sent
 #else
 #error "audio_capture: unsupported target"
 #endif
