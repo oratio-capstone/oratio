@@ -1,12 +1,85 @@
 # Jitter buffer implementation and testing
 
-The receiver holds audio briefly, restores sequence order, and discards late packets.
-Playback and the wire protocol are unchanged.
+Network audio can arrive unevenly or out of order. The jitter buffer gives packets
+a short opportunity to arrive before releasing audio in sequence at a steady pace.
+It implements the meeting's definition: a separate task between networking and
+playback that briefly holds packets, reorders them, and drops packets that arrive
+too late. Missing audio becomes silence so the receiver can continue playing.
+
+Playback and the wire protocol are unchanged. This is a fixed-delay buffer; it does
+not dynamically measure network jitter or adjust its delay.
 
 ```text
 network validation -> jitter_packet_t message buffer -> jitter task
                    -> audio_frame_t message buffer -> playback -> I2S
 ```
+
+## What was implemented
+
+Paths below are relative to `fw/`.
+
+| File | Responsibility |
+| --- | --- |
+| `lib/audio/jitter_buffer.h/.c` | Fixed eight-slot storage, sequence ordering, release deadlines, silence, and drop counters. Accepts time as an argument so the algorithm can be tested without hardware. |
+| `lib/audio/jitter_task.h/.c` | FreeRTOS worker that receives packets, runs the algorithm, sends frames to playback, and handles connection resets. |
+| `lib/network/network.h/.c` | Adds `network_task_start_buffered()` and attaches sender ID, receive time, and reset generation to incoming audio. The original direct playback entry point remains available. |
+| `src/audio_app.h/.c` | Allocates the message buffers, opens audio drivers, and starts mesh, playback, jitter, networking, and capture. Handles startup failures according to resource ownership. |
+| `src/main.c` | Starts the full audio application when `APP_AUDIO_STREAM=1`; otherwise retains the existing blink application. |
+| `src/CMakeLists.txt` | Exposes application headers to the integration test. |
+| `platformio.ini` | Adds full audio root/node, bypass, and integration-test environments. Uses conditional dependency discovery for optional audio startup. |
+| `tools/test_jitter.py` and `test/host_jitter/` | Compile and exercise the actual algorithm, worker, and startup code using deterministic host stubs. |
+| `test/test_jitter_buffer/` | Tests the worker with real FreeRTOS message buffers when run on a board. |
+| `test/test_audio_network/` | Checks full pipeline startup on a board and leaves the application running for manual PTT validation. |
+
+## How a received frame moves through the code
+
+1. Networking receives and validates an audio packet using the existing protocol.
+   It records the local receive time and preserves the sender and sequence numbers.
+2. The buffered entry point wraps the existing `audio_frame_t` in a
+   `jitter_packet_t`. This internal record also carries a connection generation;
+   it is never sent over the network.
+3. A nonblocking send places the record in the eight-record input message buffer.
+   If that buffer is full, networking drops the new record and continues.
+4. The jitter worker checks the generation and passes the record to
+   `jitter_buffer_push()`. The first accepted packet starts the prefill period.
+   Subsequent packets occupy slots indexed by their sequence numbers.
+5. `jitter_buffer_take()` releases the expected sequence when its deadline is due.
+   It returns a full frame of silence if that sequence is missing, then advances
+   to the next sequence and deadline.
+6. The worker sends the resulting ordinary `audio_frame_t` to the one-frame output
+   buffer. Existing playback applies its gain and writes samples to I2S.
+
+The microphone-to-network capture path retains its existing frame contract. The
+jitter buffer changes the receive path only.
+
+### Example with reordered and missing packets
+
+Assume packet 100 arrives at time 0, packet 102 at 10 ms, packet 101 at 20 ms,
+and packet 104 at 40 ms. With the default 60 ms prefill:
+
+| Release time | Output |
+| --- | --- |
+| 60 ms | Packet 100 |
+| 80 ms | Packet 101 |
+| 100 ms | Packet 102 |
+| 120 ms | Silence for missing packet 103 |
+| 140 ms | Packet 104 |
+
+Packet 103 is discarded if processed at or after 120 ms. These are scheduled
+release times; FreeRTOS scheduling and downstream playback add their own latency.
+
+### Stream lifecycle
+
+The buffer starts idle. The first valid packet claims the active sender and starts
+prefill. During prefill, a limited number of earlier sequences can move the starting
+sequence backward without extending the initial deadline. Once release begins,
+the expected sequence moves forward, including across the 16-bit wrap boundary.
+
+After 100 ms without accepted audio, the buffer drains accepted frames and returns
+to idle. A new stream then receives a fresh prefill. A connection reset advances an
+atomic generation counter; the worker clears its own ordering state and rejects
+queued input from older generations. Audio already handed to playback cannot be
+retracted.
 
 ## Behavior
 
