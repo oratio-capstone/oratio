@@ -864,6 +864,7 @@ static void network_task(void *arg)
             network_socket_recover(&context);
         }
         network_report_metrics();
+        gpio_set_level(NETWORK_LED_GPIO, network_is_connected());
     }
 }
 
@@ -881,6 +882,8 @@ esp_err_t network_task_start(MessageBufferHandle_t capture_buffer, MessageBuffer
 
     s_capture_buffer = capture_buffer;
     s_playback_buffer = playback_buffer;
+    gpio_reset_pin(NETWORK_LED_GPIO);
+    gpio_set_direction(NETWORK_LED_GPIO, GPIO_MODE_OUTPUT); // starts low: LED off
 
     BaseType_t result = xTaskCreatePinnedToCore(network_task, "network_task", 4096, NULL, tskIDLE_PRIORITY + 1,
                                                 &s_network_task_handle, NETWORK_TASK_CORE);
